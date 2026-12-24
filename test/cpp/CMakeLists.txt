@@ -46,6 +46,7 @@ set(TEST_SOURCES
     test_telemetry.cpp
     test_error_handling.cpp
     test_application_lifecycle.cpp
+    test_hangup.cpp
 )
 
 add_executable(posthog_telemetry_tests ${TEST_SOURCES})

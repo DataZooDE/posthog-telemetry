@@ -1,8 +1,13 @@
 #define CATCH_CONFIG_RUNNER
 #include <cstdlib>
 #include <iostream>
+#include <string>
 #include "catch.hpp"
 #include "telemetry.hpp"
+
+#ifndef _WIN32
+int RunHangupClient(const std::string &mode, const std::string &port); // test_hangup.cpp
+#endif
 
 int main(int argc, char *argv[]) {
     // Ensure tests never send data to PostHog
@@ -17,6 +22,15 @@ int main(int argc, char *argv[]) {
     setenv("DATAZOO_TELEMETRY_IN_CI", "1", 1);
 #endif
     duckdb::PostHogTelemetry::ResetDetectionCacheForTesting();
+
+#ifndef _WIN32
+    if (argc == 4 && std::string(argv[1]) == "--hangup-client") {
+        // Sends to a server of the test on this machine only.
+        unsetenv("DATAZOO_DISABLE_TELEMETRY");
+        duckdb::PostHogTelemetry::Instance().SetAutoFlushEnabledForTesting(false);
+        return RunHangupClient(argv[2], argv[3]);
+    }
+#endif
 
     // Disable automatic per-event/threshold flushing so batching and
     // aggregation are driven deterministically by explicit Flush()/Drain in the
