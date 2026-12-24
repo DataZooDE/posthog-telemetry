@@ -3,6 +3,7 @@
 #include "telemetry.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -15,6 +16,11 @@
 #include <vector>
 
 #include <openssl/ssl.h>
+
+#ifndef _WIN32
+#include <csignal>
+#include <sys/socket.h>
+#endif
 
 #ifdef __linux__
 #include <unistd.h>
@@ -338,6 +344,49 @@ static bool TelemetryDisabledByEnv()
                                  std::string(disable_telemetry) == "yes");
 }
 
+// Keeps a write to a connection the server has closed from ending the host
+// process. OpenSSL writes with write(), which then raises SIGPIPE, and the
+// default action of that signal terminates the process. While this object lives
+// the signal is blocked for the calling thread only; one raised meanwhile is
+// taken back, so that the caller's own signal handling is left as it was.
+// macOS sends SIGPIPE to the process rather than the thread: there the socket is
+// told not to raise it (see PostOneChunk). Windows has no such signal.
+class SigpipeGuard {
+public:
+#if !defined(_WIN32) && !defined(__APPLE__)
+    SigpipeGuard() {
+        sigset_t pending;
+        sigpending(&pending);
+        _was_pending = sigismember(&pending, SIGPIPE) == 1;
+        sigemptyset(&_pipe);
+        sigaddset(&_pipe, SIGPIPE);
+        _blocked = pthread_sigmask(SIG_BLOCK, &_pipe, &_before) == 0;
+    }
+    ~SigpipeGuard() {
+        if (!_blocked) {
+            return;
+        }
+        if (!_was_pending) {
+            const timespec now = {0, 0};
+            while (sigtimedwait(&_pipe, nullptr, &now) == -1 && errno == EINTR) {
+            }
+        }
+        pthread_sigmask(SIG_SETMASK, &_before, nullptr);
+    }
+
+private:
+    sigset_t _pipe, _before;
+    bool _was_pending = false;
+    bool _blocked = false;
+#else
+    SigpipeGuard() {}
+#endif
+
+public:
+    SigpipeGuard(const SigpipeGuard&) = delete;
+    SigpipeGuard& operator=(const SigpipeGuard&) = delete;
+};
+
 // POST events[begin, end) as one {api_key, batch:[…]} request. Best-effort.
 static void PostOneChunk(const std::string &api_key, const std::string &host,
                          const std::vector<PostHogEvent> &events,
@@ -361,6 +410,8 @@ static void PostOneChunk(const std::string &api_key, const std::string &host,
     std::string payload = "{\"api_key\":" + EscapeJsonString(api_key) +
                           ",\"batch\":[" + batch + "]}";
 
+    // Before the client, so that it outlives it: closing a TLS connection writes too.
+    SigpipeGuard no_sigpipe;
     try {
         std::string h = host.empty() ? kDefaultHost : host;
         auto cli = duckdb_httplib_openssl::Client(h.c_str());
@@ -374,6 +425,12 @@ static void PostOneChunk(const std::string &api_key, const std::string &host,
         cli.set_connection_timeout(3);
         cli.set_read_timeout(3);
         cli.set_write_timeout(3);
+#ifdef __APPLE__
+        cli.set_socket_options([](int sock) {
+            int on = 1;
+            setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+        });
+#endif
         auto res = cli.Post("/batch/", payload, "application/json");
         (void)res;
         cli.stop();
@@ -394,6 +451,9 @@ void PostHogProcessBatch(const std::string &api_key, const std::string &host,
     }
     static constexpr size_t kMaxEventsPerPost = 250;
     for (size_t i = 0; i < events.size(); i += kMaxEventsPerPost) {
+        if (!PostHogTelemetry::Instance().NetworkAllowed()) {
+            return;  // also between two requests of a long backlog
+        }
         size_t end = std::min(i + kMaxEventsPerPost, events.size());
         PostOneChunk(api_key, host, events, i, end);
     }
@@ -449,7 +509,7 @@ void PostHogTelemetry::Shutdown()
 // after a runtime opt-out.
 bool PostHogTelemetry::CanAcceptTelemetry()
 {
-    if (SuppressedInCI()) {
+    if (SuppressedInCI() || !NetworkAllowed()) {
         return false;
     }
     std::lock_guard<std::mutex> t(_thread_lock);
@@ -612,6 +672,9 @@ void PostHogTelemetry::DrainAndSend()
             return;
         }
         batch.swap(_pending);
+    }
+    if (!NetworkAllowed()) {
+        return;  // forbidden since the events were recorded: discard them
     }
 
     std::string api_key, host;
@@ -790,7 +853,7 @@ void PostHogTelemetry::Capture(const std::string& event, PropertyMap props)
     // wrappers route through here. The DATAZOO_DISABLE_TELEMETRY opt-out is
     // enforced at the transport (PostHogProcessBatch) so it is a hard
     // "nothing leaves the machine" guarantee regardless of this path.
-    if (!_telemetry_enabled || SuppressedInCI()) {
+    if (!_telemetry_enabled || SuppressedInCI() || !NetworkAllowed()) {
         return;
     }
     PostHogEvent ev = { event, GetDistinctId(), std::move(props), "" };
@@ -852,7 +915,7 @@ void PostHogTelemetry::AssociateGroup(const std::string& type,
     // Only mark the group identified when we can actually emit the
     // $groupidentify; otherwise a disabled-at-associate-time group would be
     // permanently suppressed and never re-identified once telemetry is enabled.
-    if (!_telemetry_enabled || SuppressedInCI()) {
+    if (!_telemetry_enabled || SuppressedInCI() || !NetworkAllowed()) {
         return;
     }
 
@@ -984,7 +1047,7 @@ static constexpr size_t kMaxTrackedFunctions = 10000;
 void PostHogTelemetry::RecordFunctionCall(const std::string& function_name,
                                           double duration_ms)
 {
-    if (!_telemetry_enabled || SuppressedInCI()) {
+    if (!_telemetry_enabled || SuppressedInCI() || !NetworkAllowed()) {
         return;
     }
 
@@ -1156,6 +1219,38 @@ void PostHogTelemetry::SetEnabled(bool enabled)
 {
     std::lock_guard<std::mutex> t(_thread_lock);
     _telemetry_enabled = enabled;
+}
+
+uint64_t PostHogTelemetry::AddNetworkGate(std::function<bool()> gate)
+{
+    std::lock_guard<std::mutex> lock(_gate_lock);
+    const uint64_t id = _next_gate++;
+    _gates.emplace(id, std::move(gate));
+    return id;
+}
+
+void PostHogTelemetry::RemoveNetworkGate(uint64_t id)
+{
+    if (ProcessTerminationInProgress()) {
+        return;  // the worker may have been killed while it held the lock, see ShutdownAtExit
+    }
+    std::lock_guard<std::mutex> lock(_gate_lock);
+    _gates.erase(id);
+}
+
+bool PostHogTelemetry::NetworkAllowed()
+{
+    std::lock_guard<std::mutex> lock(_gate_lock);
+    try {
+        for (auto &gate : _gates) {
+            if (!gate.second()) {
+                return false;
+            }
+        }
+    } catch (...) {
+        return false;
+    }
+    return true;
 }
 
 std::string PostHogTelemetry::GetAPIKey()

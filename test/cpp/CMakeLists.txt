@@ -32,10 +32,12 @@ find_library(DUCKDB_LIBRARY
 )
 message(STATUS "Found DuckDB library: ${DUCKDB_LIBRARY}")
 
-# Include directories (OpenSSL includes inherited via posthog_telemetry target)
+# Include directories (OpenSSL: test_hangup.cpp runs a TLS server; Homebrew keeps it outside the default path)
 include_directories(
     ${CMAKE_CURRENT_SOURCE_DIR}/../../include
     ${DUCKDB_THIRD_PARTY}/catch
+    ${DUCKDB_SRC_INCLUDE}
+    ${OPENSSL_INCLUDE_DIR}
 )
 
 set(TEST_SOURCES
@@ -46,6 +48,8 @@ set(TEST_SOURCES
     test_telemetry.cpp
     test_error_handling.cpp
     test_application_lifecycle.cpp
+    test_hangup.cpp
+    test_network_gate.cpp
 )
 
 add_executable(posthog_telemetry_tests ${TEST_SOURCES})

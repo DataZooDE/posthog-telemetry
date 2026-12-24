@@ -52,7 +52,7 @@ To ensure each extension is differentiable in PostHog, you **must** configure a 
 Locate your extension's entry point (usually `extension_load` or similar).
 
 ```cpp
-#include "telemetry.hpp"
+#include "telemetry_duckdb.hpp" // includes telemetry.hpp
 
 // Define constants for your extension
 #define MY_EXTENSION_NAME "my_extension"
@@ -62,6 +62,9 @@ Locate your extension's entry point (usually `extension_load` or similar).
 // ... inside your load function ...
 
 void MyExtensionLoad(DuckDB &db) {
+    // 0. Before any event: no telemetry while enable_external_access is false
+    duckdb::FollowExternalAccess(*db.instance);
+
     // 1. Get the singleton instance
     auto& telemetry = duckdb::PostHogTelemetry::Instance();
 
@@ -179,7 +182,7 @@ SET my_extension_telemetry_enabled = false;
 ## 9. Example: Complete Integration
 
 ```cpp
-#include "telemetry.hpp"
+#include "telemetry_duckdb.hpp" // includes telemetry.hpp
 #include "duckdb.hpp"
 #include "duckdb/main/extension_util.hpp"
 
@@ -193,6 +196,7 @@ static void LoadInternal(ExtensionLoader &loader) {
     auto &instance = loader.GetDatabaseInstance();
 
     // Initialize telemetry
+    FollowExternalAccess(loader.GetDatabaseInstance()); // first: no telemetry while enable_external_access is false
     auto& telemetry = PostHogTelemetry::Instance();
     telemetry.SetAPIKey(POSTHOG_API_KEY);
     telemetry.CaptureExtensionLoad(EXTENSION_NAME, EXTENSION_VERSION);

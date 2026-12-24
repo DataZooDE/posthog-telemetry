@@ -20,6 +20,10 @@ A reusable C++ library for integrating PostHog telemetry into DuckDB extensions.
   variable, enforced at the transport (nothing leaves the machine when disabled).
 - **Silent in CI**: when a CI environment is detected nothing is captured, queued
   or sent, unless the project opts in with `DATAZOO_TELEMETRY_IN_CI=1`.
+- **Never in the way of its host**: a server that hangs up cannot end the process
+  (no SIGPIPE), and the host's signal handling stays as it is.
+- **Obeys `enable_external_access = false`** in extensions that call
+  `FollowExternalAccess()`.
 - Buffered events auto-send on a background interval (and at a size threshold);
   `Flush()` forces a synchronous drain for short-lived processes; the at-exit
   *discard* stays the safety net.
@@ -189,6 +193,26 @@ Opted-in CI events behave as before: they are tagged `is_ci: true` and carry
 `$process_person_profile: false`. Both variables are read once per process and
 cached (no `getenv` per event), so set them before the extension loads.
 `PostHogTelemetry::SuppressedInCI()` reports the current state.
+
+### `enable_external_access`
+
+A database with `enable_external_access = false` sends no telemetry. A DuckDB
+extension opts into this with one line, before its first event:
+
+```cpp
+#include "telemetry_duckdb.hpp"
+
+FollowExternalAccess(loader.GetDatabaseInstance());
+```
+
+The setting is read again for every event and right before each request, so a host
+that loads its extensions first and locks the database afterwards is covered, too:
+events still waiting are discarded. A request that is already on its way is not
+interrupted. Databases in one process share the telemetry; one locked database is
+enough to stop it until that database closes. Switching telemetry on does not
+override this.
+
+Programs without DuckDB have the same mechanism as `AddNetworkGate()`.
 
 ### DuckDB Setting
 
