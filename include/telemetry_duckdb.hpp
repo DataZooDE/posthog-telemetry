@@ -10,6 +10,7 @@
 #if !defined(POSTHOG_TELEMETRY_DISABLED)
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/storage/object_cache.hpp"
 #endif
 
@@ -24,7 +25,7 @@ namespace duckdb {
 class TelemetryExternalAccessGate : public ObjectCacheEntry {
 public:
     explicit TelemetryExternalAccessGate(DatabaseInstance &db)
-        : _id(PostHogTelemetry::Instance().AddNetworkGate([&db] { return Allowed(db, db.config.options, 0); })) {
+        : _id(PostHogTelemetry::Instance().AddNetworkGate([&db] { return Allowed<EnableExternalAccessSetting>(db.config, 0); })) {
     }
     ~TelemetryExternalAccessGate() override {
         PostHogTelemetry::Instance().RemoveNetworkGate(_id);
@@ -42,17 +43,19 @@ public:
     }
 
 private:
-    // DuckDB 1.4 keeps this setting in a field, which its general lookup does not know; 1.5 and later have no such field.
-    template <class OPTIONS>
-    static auto Allowed(const DatabaseInstance &, const OPTIONS &options, int)
-        -> decltype(static_cast<bool>(options.enable_external_access)) {
-        return options.enable_external_access;
+    // DuckDB 1.4 keeps this setting in a field; 1.5 and later have no such field. There it is read by its index: a lookup by
+    // name costs microseconds and takes a lock that all threads share, and this is asked for every recorded function call.
+    template <class SETTING, class CONFIG>
+    static auto Allowed(const CONFIG &config, int) -> decltype(static_cast<bool>(config.options.enable_external_access)) {
+        return config.options.enable_external_access;
     }
-    template <class OPTIONS>
-    static bool Allowed(const DatabaseInstance &db, const OPTIONS &, long) {
+    template <class SETTING, class CONFIG>
+    static bool Allowed(const CONFIG &config, long) {
         Value allowed;
-        return db.TryGetCurrentSetting("enable_external_access", allowed) && !allowed.IsNull() &&
-               BooleanValue::Get(allowed);
+        if (!config.TryGetCurrentUserSetting(SETTING::SettingIndex, allowed)) {
+            return string(SETTING::DefaultValue) == "true"; // never set
+        }
+        return !allowed.IsNull() && BooleanValue::Get(allowed);
     }
 
     const uint64_t _id;
