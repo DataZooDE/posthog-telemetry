@@ -451,6 +451,9 @@ void PostHogProcessBatch(const std::string &api_key, const std::string &host,
     }
     static constexpr size_t kMaxEventsPerPost = 250;
     for (size_t i = 0; i < events.size(); i += kMaxEventsPerPost) {
+        if (!PostHogTelemetry::Instance().NetworkAllowed()) {
+            return;  // also between two requests of a long backlog
+        }
         size_t end = std::min(i + kMaxEventsPerPost, events.size());
         PostOneChunk(api_key, host, events, i, end);
     }
@@ -506,7 +509,7 @@ void PostHogTelemetry::Shutdown()
 // after a runtime opt-out.
 bool PostHogTelemetry::CanAcceptTelemetry()
 {
-    if (SuppressedInCI()) {
+    if (SuppressedInCI() || !NetworkAllowed()) {
         return false;
     }
     std::lock_guard<std::mutex> t(_thread_lock);
@@ -669,6 +672,9 @@ void PostHogTelemetry::DrainAndSend()
             return;
         }
         batch.swap(_pending);
+    }
+    if (!NetworkAllowed()) {
+        return;  // forbidden since the events were recorded: discard them
     }
 
     std::string api_key, host;
@@ -847,7 +853,7 @@ void PostHogTelemetry::Capture(const std::string& event, PropertyMap props)
     // wrappers route through here. The DATAZOO_DISABLE_TELEMETRY opt-out is
     // enforced at the transport (PostHogProcessBatch) so it is a hard
     // "nothing leaves the machine" guarantee regardless of this path.
-    if (!_telemetry_enabled || SuppressedInCI()) {
+    if (!_telemetry_enabled || SuppressedInCI() || !NetworkAllowed()) {
         return;
     }
     PostHogEvent ev = { event, GetDistinctId(), std::move(props), "" };
@@ -909,7 +915,7 @@ void PostHogTelemetry::AssociateGroup(const std::string& type,
     // Only mark the group identified when we can actually emit the
     // $groupidentify; otherwise a disabled-at-associate-time group would be
     // permanently suppressed and never re-identified once telemetry is enabled.
-    if (!_telemetry_enabled || SuppressedInCI()) {
+    if (!_telemetry_enabled || SuppressedInCI() || !NetworkAllowed()) {
         return;
     }
 
@@ -1041,7 +1047,7 @@ static constexpr size_t kMaxTrackedFunctions = 10000;
 void PostHogTelemetry::RecordFunctionCall(const std::string& function_name,
                                           double duration_ms)
 {
-    if (!_telemetry_enabled || SuppressedInCI()) {
+    if (!_telemetry_enabled || SuppressedInCI() || !NetworkAllowed()) {
         return;
     }
 
@@ -1213,6 +1219,38 @@ void PostHogTelemetry::SetEnabled(bool enabled)
 {
     std::lock_guard<std::mutex> t(_thread_lock);
     _telemetry_enabled = enabled;
+}
+
+uint64_t PostHogTelemetry::AddNetworkGate(std::function<bool()> gate)
+{
+    std::lock_guard<std::mutex> lock(_gate_lock);
+    const uint64_t id = _next_gate++;
+    _gates.emplace(id, std::move(gate));
+    return id;
+}
+
+void PostHogTelemetry::RemoveNetworkGate(uint64_t id)
+{
+    if (ProcessTerminationInProgress()) {
+        return;  // the worker may have been killed while it held the lock, see ShutdownAtExit
+    }
+    std::lock_guard<std::mutex> lock(_gate_lock);
+    _gates.erase(id);
+}
+
+bool PostHogTelemetry::NetworkAllowed()
+{
+    std::lock_guard<std::mutex> lock(_gate_lock);
+    try {
+        for (auto &gate : _gates) {
+            if (!gate.second()) {
+                return false;
+            }
+        }
+    } catch (...) {
+        return false;
+    }
+    return true;
 }
 
 std::string PostHogTelemetry::GetAPIKey()

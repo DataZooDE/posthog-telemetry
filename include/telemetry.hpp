@@ -288,6 +288,18 @@ public:
     bool IsEnabled();
     void SetEnabled(bool enabled);
 
+    // A network gate answers "may telemetry use the network now?". While any
+    // gate says no (or throws), nothing is recorded or sent, and events whose turn
+    // to be sent comes are discarded; SetEnabled(true) does not override it. Gates are asked per
+    // event on the caller's thread and again on the worker right before it sends,
+    // so they must be quick, thread-safe, and must not call back into telemetry.
+    // RemoveNetworkGate waits for a running question: afterwards the gate is not
+    // asked any more and what it refers to may be destroyed.
+    // DuckDB extensions use FollowExternalAccess() of telemetry_duckdb.hpp.
+    uint64_t AddNetworkGate(std::function<bool()> gate);
+    void RemoveNetworkGate(uint64_t id);
+    bool NetworkAllowed();
+
     std::string GetAPIKey();
     void SetAPIKey(std::string new_key);
 
@@ -467,6 +479,10 @@ private:
     uint64_t _sample_stride = 1;          // effective decimation: record 1 of N
     double _effective_sample_rate = 1.0;  // 1.0 / _sample_stride, stamped on events
 
+    std::map<uint64_t, std::function<bool()>> _gates;  // see AddNetworkGate
+    uint64_t _next_gate = 1;
+    std::mutex _gate_lock;   // held while gates are asked; taken without any other lock of this class
+
     std::map<std::string, std::string> _groups;      // group type -> key ($groups)
     std::set<std::string> _identified_groups;        // (type,key) already $groupidentify'd
 };
@@ -478,6 +494,7 @@ private:
 // No-op stubs: every telemetry call compiles to nothing. Keep this in sync
 // with the real public API above.
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 #include <type_traits>
@@ -530,6 +547,9 @@ public:
     std::string GetExtensionName() { return ""; }
     bool IsEnabled() { return false; }
     void SetEnabled(bool) {}
+    uint64_t AddNetworkGate(std::function<bool()>) { return 0; }
+    void RemoveNetworkGate(uint64_t) {}
+    bool NetworkAllowed() { return false; }
     std::string GetAPIKey() { return ""; }
     void SetAPIKey(std::string) {}
     void SetHost(const std::string&) {}

@@ -36,6 +36,7 @@ message(STATUS "Found DuckDB library: ${DUCKDB_LIBRARY}")
 include_directories(
     ${CMAKE_CURRENT_SOURCE_DIR}/../../include
     ${DUCKDB_THIRD_PARTY}/catch
+    ${DUCKDB_SRC_INCLUDE}
 )
 
 set(TEST_SOURCES
@@ -47,6 +48,7 @@ set(TEST_SOURCES
     test_error_handling.cpp
     test_application_lifecycle.cpp
     test_hangup.cpp
+    test_network_gate.cpp
 )
 
 add_executable(posthog_telemetry_tests ${TEST_SOURCES})
